@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Show the coordinating terminal's minions in a Rex pane."""
+
+import argparse
+import curses
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+from contextlib import contextmanager
+from itertools import chain, product
+
+PANE_TITLE = "Minions"
+STATES = ("working", "idle", "done", "failed", "interrupted")
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SCRIPT = str(Path(__file__).resolve())
+THEME_FILENAME = "rex-subagents-theme.json"
+THEME_ACCENTS = {5: "heading", 6: "active"}
+SUBAGENT_EVENTS = ("SubagentStart", "SubagentStop")
+INSTRUCTIONS_HEADING = "## Rex-based agent instructions"
+LEGACY_INSTRUCTIONS_INTRO = (
+    "- When delegating work in Rex, use native Codex subagents. Open one shared\n"
+    "  Minions pane from the coordinating terminal.\n"
+)
+INSTRUCTIONS_INTRO = (
+    "- Use this workflow only inside Rex. Delegate through your coding agent's\n"
+    "  built-in subagent tool. Open one shared Minions pane from the coordinating\n"
+    "  terminal."
+)
+INSTRUCTIONS = f"""{INSTRUCTIONS_HEADING}
+
+{INSTRUCTIONS_INTRO}
+- Before each new batch, run `rex-subagents clear` and `rex-subagents show`.
+  If rexpad is open, use `rex-subagents show --below <rexpad-block-id>`.
+  Save the Minions pane ID printed by `show`, which reuses an open pane.
+- Lifecycle hooks add and remove agent rows for subagents that emit events.
+  After spawning an agent, run `rex capture -b <minions-pane-id> --trim`
+  and read the eight-character ID on the new row. If the row is still
+  loading, capture again while the agent is active. Run
+  `rex-subagents label <short-id> <name> "Task summary"` and keep the ID for
+  later updates. Use the coding agent's own task ID for coordination.
+  Label each new row before spawning the next agent. Keep summaries brief
+  and omit sensitive data.
+- If the hooks are unavailable, track an agent with
+  `rex-subagents set <agent-id> working "Task summary"`. Use
+  `rex-subagents set <agent-id> <state>` with `idle`, `done`, `failed`, or
+  `interrupted` to remove a manual or stale row. Use the full ID for a
+  hook-managed row. If Copilot assigned no start ID, the pane shows a
+  temporary tracking ID that you can use to label or remove the row.
+- Press `q` in Minions to close it.
+"""
+
+
+def rex(*args):
+    return subprocess.run(("rex", *args), capture_output=True, text=True,
+                          timeout=10, check=True).stdout
+
+
+def directory(owner):
+    key = hashlib.sha256(owner.encode()).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"rex-agents-{os.getuid()}-{key}"
+
+
+def read(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+@contextmanager
+def atomic_text_writer(path, permissions=None):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                     dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            yield stream
+            stream.close()
+            if permissions is not None:
+                temporary.chmod(permissions)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def write(path, value, indent=None, permissions=None):
+    with atomic_text_writer(path, permissions) as stream:
+        json.dump(value, stream, indent=indent)
+        if indent is not None:
+            stream.write("\n")
+
+
+def parse_ghostty_theme(path):
+    colors = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if value.startswith('"') and value.endswith('"'):
+            value = value[1:-1].strip()
+        if key == "palette":
+            index, _, value = value.partition("=")
+            index = index.strip()
+            try:
+                base = 0 if index.lower().startswith(("0x", "0o", "0b")) else 10
+                key = THEME_ACCENTS.get(int(index, base))
+            except ValueError:
+                continue
+            if key is None:
+                continue
+        elif key not in ("background", "foreground"):
+            continue
+        colors[key] = value.strip(), number
+
+    for key in ("background", "foreground"):
+        if key not in colors:
+            raise ValueError(f"{path}: missing {key} color")
+
+    palette = {}
+    for key, (value, number) in colors.items():
+        match = re.fullmatch(r"#?([0-9a-fA-F]{6})", value)
+        if match is None:
+            raise ValueError(f"{path}:{number}: expected a six-digit hex RGB color such as #aabbcc")
+        palette[key] = list(bytes.fromhex(match[1]))
+    return palette
+
+
+def install_executable(bindir, configure_theme):
+    theme_file = os.environ.get("REX_SUBAGENTS_GHOSTTY_THEME", os.environ.get("GHOSTTY_THEME"))
+    palette = None
+    if configure_theme and theme_file:
+        theme_path = Path(theme_file).expanduser()
+        print(f"Reading Ghostty theme from {theme_path}", flush=True)
+        palette = parse_ghostty_theme(theme_path)
+    print(f"Installing rex-subagents at {bindir.absolute() / 'rex-subagents'}", flush=True)
+    subprocess.run(("install", "-d", "--", str(bindir)), capture_output=True, text=True, check=True)
+    bindir = bindir.resolve()
+    executable = bindir / "rex-subagents"
+    with tempfile.TemporaryDirectory(dir=bindir) as stage:
+        stage_dir = Path(stage)
+        staged_executable = stage_dir / executable.name
+        shutil.copyfile(SCRIPT, staged_executable)
+        staged_executable.chmod(0o755)
+        if not configure_theme:
+            staged_executable.replace(executable)
+            return
+
+        sidecar = bindir / THEME_FILENAME
+        staged_theme = stage_dir / sidecar.name
+        previous_theme = stage_dir / "previous-theme"
+        if palette is not None:
+            write(staged_theme, palette, indent=2, permissions=0o644)
+        with lock_config(sidecar):
+            if palette is None:
+                if sidecar.is_dir() and not sidecar.is_symlink():
+                    raise IsADirectoryError(f"Expected a palette file at {sidecar}.")
+                try:
+                    sidecar.replace(previous_theme)
+                except FileNotFoundError:
+                    pass
+            else:
+                try:
+                    shutil.copy2(sidecar, previous_theme, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                staged_theme.replace(sidecar)
+            try:
+                staged_executable.replace(executable)
+            except OSError:
+                if previous_theme.exists() or previous_theme.is_symlink():
+                    previous_theme.replace(sidecar)
+                else:
+                    sidecar.unlink(missing_ok=True)
+                raise
+    if palette is None:
+        print("  Using the default Catppuccin Mocha palette.", flush=True)
+    else:
+        print(f"  Saved Ghostty palette to {sidecar}", flush=True)
+
+
+def show(root, owner, anchor):
+    scope = ("--session", owner)
+    saved = read(root / "pane.json", None)
+    if saved:
+        try:
+            rex("block", "inspect", *scope, saved)
+            return saved
+        except subprocess.CalledProcessError:
+            pass
+    options = ("--split=below", "--ratio=50") if anchor else ("--split=right", "--ratio=30")
+    response = rex("split", *scope, "-b", anchor or owner, *options, "--focus=false",
+                   "--label", PANE_TITLE, "--json", "--", SCRIPT, "view", "--owner", owner)
+    pane = json.loads(response)["block_ids"][0]
+    write(root / "pane.json", pane)
+    return pane
+
+
+def clean(value):
+    return "".join(char if char.isprintable() else " " for char in value)
+
+
+def load_palette(path):
+    try:
+        palette = read(path, None)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(palette, dict) or not {"background", "foreground"} <= palette.keys():
+        return None
+    for key in ("background", "foreground", "heading", "active"):
+        if key in palette:
+            rgb = palette[key]
+            if not isinstance(rgb, list) or len(rgb) != 3:
+                return None
+            if not all(type(channel) is int and 0 <= channel <= 255 for channel in rgb):
+                return None
+    return palette
+
+
+def xterm_color(rgb):
+    cube = product((0, 95, 135, 175, 215, 255), repeat=3)
+    grayscale = ((shade,) * 3 for shade in range(8, 239, 10))
+    index, _ = min(enumerate(chain(cube, grayscale), start=16),
+                   key=lambda entry: sum((a - b) ** 2 for a, b in zip(entry[1], rgb)))
+    return index
+
+
+def set_terminal_color(index, rgb, custom):
+    # xterm terminfo rounds down when it converts curses' 0–1000 values to 8 bits.
+    offset = 254 if custom else 127
+    curses.init_color(index, *((channel * 1000 + offset) // 255 for channel in rgb))
+
+
+def theme(screen):
+    roles = (
+        ("heading", (203, 166, 247), 183),
+        ("name", (205, 214, 244), 189),
+        ("detail", (166, 173, 200), 146),
+        ("active", (148, 226, 213), 116),
+    )
+    styles = dict(heading=curses.A_BOLD, name=curses.A_BOLD, detail=curses.A_DIM, active=0)
+    if not curses.has_colors() or curses.COLORS < 256:
+        return styles
+    palette = load_palette(Path(SCRIPT).with_name(THEME_FILENAME))
+    mutable_colors = curses.can_change_color()
+    background = 235
+    background_rgb = palette["background"] if palette else (30, 30, 46)
+    if mutable_colors:
+        set_terminal_color(background, background_rgb, bool(palette))
+    elif palette:
+        background = xterm_color(background_rgb)
+    for pair, (role, rgb, color) in enumerate(roles, 1):
+        if palette:
+            rgb = palette.get(role, palette["foreground"]) if role in ("heading", "active") else palette["foreground"]
+            if not mutable_colors:
+                color = xterm_color(rgb)
+        if mutable_colors:
+            set_terminal_color(color, rgb, bool(palette))
+        curses.init_pair(pair, color, background)
+        styles[role] = curses.color_pair(pair)
+    styles["name"] |= curses.A_BOLD
+    styles["heading"] |= curses.A_BOLD
+    if palette:
+        styles["detail"] |= curses.A_DIM
+    screen.bkgd(" ", styles["name"] & curses.A_COLOR)
+    return styles
+
+
+def cell_width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def clip(value, width):
+    if width <= 0:
+        return "", 0
+    cells = 0
+    for index, char in enumerate(value):
+        cells += cell_width(char)
+        if cells > width:
+            prefix, used = clip_prefix(value[:index], width - 1)
+            return prefix + "…", used + 1
+    return value, cells
+
+
+def clip_prefix(value, width):
+    cells = 0
+    for index, char in enumerate(value):
+        count = cell_width(char)
+        if cells + count > width:
+            return value[:index], cells
+        cells += count
+    return value, cells
+
+
+def draw(screen, root):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    styles = theme(screen)
+    started = time.monotonic()
+    while True:
+        rows = [agent for agent in read(root / "agents.json", {}).values()
+                if agent["state"] == "working"]
+        screen.erase()
+        height, width = screen.getmaxyx()
+
+        def put(line, column, value, role):
+            value, cells = clip(value, width - column - 1)
+            if line < height and value:
+                screen.addstr(line, column, value, styles[role])
+            return cells
+
+        count = f"{len(rows)} active"
+        if width >= len(count) + 15:
+            put(0, width - len(count) - 2, count, "detail")
+        put(0, 1, PANE_TITLE, "heading")
+        if not rows:
+            put(2, 1, "No active minions", "detail")
+        spinner = SPINNER[int((time.monotonic() - started) * 8) % len(SPINNER)]
+        footer = height - 1
+        for index, agent in enumerate(rows):
+            line = 2 + 3 * index
+            if line + 1 >= footer:
+                break
+            name, _ = clip(agent["name"], width - 4)
+            cells = put(line, 1, name, "name")
+            put(line, cells + 2, spinner, "active")
+            put(line + 1, 3, agent["detail"] or "Working", "detail")
+        if height >= 4:
+            put(footer, 1, "q  close", "detail")
+        screen.refresh()
+        screen.timeout(125 if rows else 350)
+        if screen.getch() in (ord("q"), 27):
+            return
+
+
+@contextmanager
+def locked(path):
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def change_agents(root, update):
+    with locked(root / "lock"):
+        path = root / "agents.json"
+        agents = read(path, {})
+        update(agents)
+        write(path, agents)
+
+
+@contextmanager
+def lock_config(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_dir = directory(str(path))
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    with locked(lock_dir / "lock"):
+        yield
+
+
+def install_hooks(path, executable, copilot=False):
+    path = path.resolve()
+    executable = executable.expanduser().absolute()
+    command = f"{shlex.quote(str(executable))} hook"
+    commands = {command}
+    home = str(Path.home()) + "/"
+    if str(executable).startswith(home):
+        commands.add(f"~/{shlex.quote(str(executable)[len(home):])} hook")
+
+    with lock_config(path):
+        config = read(path, {})
+        if not isinstance(config, dict):
+            raise ValueError(f"{path} must contain a JSON object")
+        hooks = config.setdefault("hooks", {})
+        if not isinstance(hooks, dict):
+            raise ValueError(f"{path}: hooks must be a JSON object")
+
+        if copilot:
+            version = config.setdefault("version", 1)
+            if type(version) is not int or version != 1:
+                raise ValueError(f"{path}: hook configuration version must be 1")
+
+        changed = False
+        for event in SUBAGENT_EVENTS:
+            if copilot:
+                event_name = event[0].lower() + event[1:]
+                entries = hooks.setdefault(event_name, [])
+                if not isinstance(entries, list):
+                    raise ValueError(f"{path}: {event_name} must be a JSON array")
+                handler = f"{command} --copilot-event {event}"
+                if not any(isinstance(entry, dict) and not entry.get("matcher")
+                           and entry.get("type", "command") == "command"
+                           and (entry.get("bash") or entry.get("command")) == handler
+                           for entry in entries):
+                    entries.append({"type": "command", "bash": handler})
+                    changed = True
+                continue
+
+            groups = hooks.setdefault(event, [])
+            if not isinstance(groups, list):
+                raise ValueError(f"{path}: {event} must be a JSON array")
+            for group in groups:
+                if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                    raise ValueError(f"{path}: invalid {event} hook group")
+            if any(isinstance(hook, dict) and hook.get("type") == "command"
+                   and isinstance(hook.get("command"), str) and hook["command"] in commands
+                   for group in groups if group.get("matcher") in (None, "", "*")
+                   for hook in group["hooks"]):
+                continue
+            groups.append({"hooks": [{"type": "command", "command": command}]})
+            changed = True
+
+        if changed:
+            permissions = path.stat().st_mode & 0o777 if path.exists() else None
+            write(path, config, indent=2, permissions=permissions)
+    print(f"  {'Installed Minions hooks in' if changed else 'Minions hooks already in'} {path}", flush=True)
+
+
+def install_instructions(path, section=INSTRUCTIONS, markers=(INSTRUCTIONS_HEADING,)):
+    path = path.resolve()
+    with lock_config(path):
+        try:
+            contents = path.read_bytes().decode("utf-8")
+            permissions = path.stat().st_mode & 0o777
+        except FileNotFoundError:
+            contents = ""
+            permissions = None
+
+        newline = "\r\n" if "\r\n" in contents else "\n"
+        if any(line.strip() in markers for line in contents.lstrip("\ufeff").splitlines()):
+            heading = f"{INSTRUCTIONS_HEADING}\n\n"
+            legacy = (heading + LEGACY_INSTRUCTIONS_INTRO).replace("\n", newline)
+            if section != INSTRUCTIONS or legacy not in contents:
+                print(f"  Minions instructions already in {path}", flush=True)
+                return
+            updated = (heading + INSTRUCTIONS_INTRO + "\n").replace("\n", newline)
+            with atomic_text_writer(path, permissions) as stream:
+                stream.write(contents.replace(legacy, updated, 1))
+            print(f"  Updated Minions instructions in {path}", flush=True)
+            return
+
+        with atomic_text_writer(path, permissions) as stream:
+            stream.write(contents)
+            if contents and not contents.endswith(newline * 2):
+                stream.write(newline if contents.endswith(newline) else newline * 2)
+            stream.write(section.replace("\n", newline))
+    print(f"  Installed Minions instructions in {path}", flush=True)
+
+
+def install_project_instructions(project, agents):
+    shared = project / "AGENTS.md"
+    install_instructions(shared)
+    if "codex" in agents:
+        install_codex_override(project)
+    if "claude" in agents:
+        claude = project / "CLAUDE.md"
+        nested = project / ".claude" / "CLAUDE.md"
+        if not claude.exists() and nested.exists():
+            claude = nested
+        if claude.resolve() != shared.resolve():
+            reference = os.path.relpath(shared, claude.parent)
+            instruction = f"@{reference}"
+            install_instructions(claude, f"{instruction}\n",
+                                 (INSTRUCTIONS_HEADING, instruction, f"@./{reference}"))
+
+
+def install_codex_override(target):
+    override = target / "AGENTS.override.md"
+    if override.is_file() and override.stat().st_size:
+        install_instructions(override)
+
+
+def install_for_agents(args):
+    installing_hooks = args.command == "install-hooks"
+    kind = "lifecycle hooks" if installing_hooks else "agent instructions"
+    codex_override = os.environ.get("CODEX_CONFIG_DIR")
+    codex_dir = codex_override or os.environ.get("CODEX_HOME") or "~/.codex"
+    locations = {
+        "claude": ("Claude Code", os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude",
+                   "settings.json", "CLAUDE.md"),
+        "codex": ("Codex", codex_dir, "hooks.json", "AGENTS.md"),
+        "copilot": ("GitHub Copilot CLI", os.environ.get("COPILOT_HOME") or "~/.copilot",
+                    "hooks/rex-subagents.json", "copilot-instructions.md"),
+    }
+    agents = [agent for agent in locations if shutil.which(agent) or (agent == "codex" and codex_override)]
+    if not agents:
+        print(f"Skipping {kind}. No supported coding agents found on PATH (claude, codex, copilot).", flush=True)
+        return 0
+    names = ", ".join(locations[agent][0] for agent in agents)
+    if not installing_hooks and args.project_dir:
+        project = Path(args.project_dir).expanduser()
+        print(f"Installing project instructions for {names} in {project.absolute()}", flush=True)
+        install_project_instructions(project, agents)
+        return 0
+
+    print(f"Installing {kind} for {names}.", flush=True)
+    status = 0
+    for agent in agents:
+        name, config_dir, hooks, instructions = locations[agent]
+        target = Path(config_dir).expanduser().absolute()
+        if args.destdir:
+            target = Path(args.destdir) / target.relative_to(target.anchor)
+        try:
+            if installing_hooks:
+                install_hooks(target / hooks, args.executable, copilot=agent == "copilot")
+            else:
+                install_instructions(target / instructions)
+                if agent == "codex":
+                    install_codex_override(target)
+        except (OSError, ValueError) as error:
+            print(f"{name} setup failed. {error}", file=sys.stderr)
+            status = 1
+    return status
+
+
+def apply_hook(root, event, copilot_event=None):
+    if not isinstance(event, dict):
+        return
+    if copilot_event:
+        name = copilot_event
+        agent = event.get("agentId")
+        role = event.get("agentName")
+        session = event.get("sessionId")
+        group = [session, role] if all(isinstance(value, str) and value for value in (session, role)) else None
+    else:
+        name = event.get("hook_event_name")
+        agent = event.get("agent_id")
+        role = event.get("agent_type")
+        group = None
+
+    agent = agent if isinstance(agent, str) and agent else None
+    if name not in SUBAGENT_EVENTS or (not agent and group is None):
+        return
+    turn = event.get("turn_id")
+
+    def update(agents):
+        key = agent
+        row = agents.get(key)
+        if name == "SubagentStart":
+            if not row or row["state"] != "working":
+                key = key or uuid.uuid4().hex[-8:]
+                label = role if isinstance(role, str) and role not in ("", "agent", "subagent") else "minion"
+                row = dict(name=f"{clean(label)[:71]} {key[-8:]}",
+                           state="working", detail="")
+                agents[key] = row
+            if group is not None:
+                row.update(copilot_group=group, temporary_id=agent is None)
+            row["hook_turn"] = turn
+        elif row and "hook_turn" in row and row["hook_turn"] == turn:
+            del agents[key]
+        elif row is None and group is not None:
+            # Copilot can report only the session and agent name at startup.
+            pending = next((key for key, row in agents.items() if row.get("copilot_group") == group
+                            and (not agent or row.get("temporary_id"))), None)
+            if pending is not None:
+                del agents[pending]
+
+    change_agents(root, update)
+
+
+def label_agent(agents, agent, name, detail):
+    row = agents.get(agent)
+    if not row and agent:
+        matches = [row for key, row in agents.items()
+                   if key.startswith(agent) or key.endswith(agent)]
+        if len(matches) != 1:
+            return
+        row = matches[0]
+    if row and row["state"] == "working":
+        row["name"] = clean(name)[:80]
+        if detail is not None:
+            row["detail"] = clean(detail)[:160]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    open_pane = commands.add_parser("show")
+    open_pane.add_argument("--below", metavar="BLOCK", help="Place the pane below rexpad.")
+    update = commands.add_parser("set")
+    update.add_argument("agent", metavar="MINION_ID", help="Minion ID or manual tracking name.")
+    update.add_argument("state", choices=STATES)
+    update.add_argument("detail", nargs="?", default="")
+    commands.add_parser("clear", help="Clear tracked minions from the pane.")
+    label = commands.add_parser("label", help="Rename or describe an active minion.")
+    label.add_argument("agent", metavar="MINION_ID", help="Full minion ID or a unique prefix or suffix.")
+    label.add_argument("name")
+    label.add_argument("detail", nargs="?")
+    hook = commands.add_parser("hook", help="Read a subagent lifecycle event from stdin.")
+    hook.add_argument("--copilot-event", choices=SUBAGENT_EVENTS)
+    executable = commands.add_parser("install-executable", help="Install the Rex Subagents executable.")
+    executable.add_argument("bindir", metavar="DIRECTORY")
+    executable.add_argument("--configure-theme", action="store_true", help="Apply the GHOSTTY_THEME install option.")
+    installer = commands.add_parser("install-hooks", help="Install lifecycle hooks for detected coding agents.")
+    installer.add_argument("--config-dir", type=Path, help="Install directly to this Codex configuration directory.")
+    installer.add_argument("--executable", type=Path, required=True)
+    instructions = commands.add_parser("install-instructions", help="Install instructions for detected coding agents.")
+    instructions.add_argument("directory", nargs="?", type=Path, help="Install directly to this directory's AGENTS.md.")
+    instructions.add_argument("--project-dir", help="Install instructions in this project directory.")
+    for command in (installer, instructions):
+        command.add_argument("--destdir", help="Stage user configuration under this directory.")
+    view = commands.add_parser("view")
+    view.add_argument("--owner", required=True)
+    args = parser.parse_args()
+    if args.command in ("install-executable", "install-hooks", "install-instructions"):
+        try:
+            if args.command == "install-executable":
+                if not args.bindir:
+                    raise ValueError("Set BINDIR to an install directory.")
+                install_executable(Path(args.bindir), args.configure_theme)
+            elif args.command == "install-hooks" and args.config_dir is not None:
+                install_hooks(args.config_dir.expanduser() / "hooks.json", args.executable)
+            elif args.command == "install-instructions" and args.directory is not None:
+                install_instructions(args.directory.expanduser() / "AGENTS.md")
+            elif install_for_agents(args):
+                sys.exit(1)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.exit(1, f"{getattr(error, 'stderr', None) or error}\n")
+        return
+    owner = getattr(args, "owner", None) or os.environ.get("REX_BLOCK")
+    if args.command == "hook" and not owner:
+        print("{}")
+        return
+    if not owner:
+        parser.error("Run inside a Rex pane.")
+    root = directory(owner)
+    root.mkdir(mode=0o700, exist_ok=True)
+    if args.command == "view":
+        curses.wrapper(draw, root)
+        return
+    try:
+        if args.command == "hook":
+            apply_hook(root, json.load(sys.stdin), args.copilot_event)
+            print("{}")
+        elif args.command == "label":
+            change_agents(root, lambda agents: label_agent(agents, args.agent, args.name, args.detail))
+        elif args.command == "show":
+            with locked(root / "lock"):
+                print(show(root, owner, args.below))
+        elif args.command == "clear":
+            change_agents(root, dict.clear)
+        elif args.state == "working":
+            def set_working(agents):
+                row = agents.setdefault(args.agent, {"name": clean(args.agent)[:80]})
+                row.update(state=args.state, detail=clean(args.detail)[:160])
+
+            change_agents(root, set_working)
+        else:
+            change_agents(root, lambda agents: agents.pop(args.agent, None))
+    except (EOFError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{getattr(error, 'stderr', None) or error}\n")
+
+
+if __name__ == "__main__":
+    main()
