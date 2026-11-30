@@ -190,16 +190,17 @@ def install_executable(bindir, configure_theme):
 
 
 def show(root, owner, anchor):
-    scope = ("--session", owner)
+    # Owner and pane IDs are block IDs. Rex resolves them without a scope, and
+    # rejects a block ID passed to --session.
     saved = read(root / "pane.json", None)
     if saved:
         try:
-            rex("block", "inspect", *scope, saved)
+            rex("block", "inspect", saved)
             return saved
         except subprocess.CalledProcessError:
             pass
     options = ("--split=below", "--ratio=50") if anchor else ("--split=right", "--ratio=30")
-    response = rex("split", *scope, "-b", anchor or owner, *options, "--focus=false",
+    response = rex("split", "-b", anchor or owner, *options, "--focus=false",
                    "--label", PANE_TITLE, "--json", "--", SCRIPT, "view", "--owner", owner)
     pane = json.loads(response)["block_ids"][0]
     write(root / "pane.json", pane)
